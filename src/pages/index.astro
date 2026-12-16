@@ -1,6 +1,7 @@
 ---
 import Layout from "../layouts/Layout.astro";
 import PlayerBar from "../components/home/PlayerBar.astro";
+import { RADIO_PUBLIC_PAGE_URL } from "../components/radio/config";
 import { icons } from "../components/home/icons";
 import "../styles/home.css";
 
@@ -35,7 +36,7 @@ const social = [
       <noscript>
         <p class="ea-noscript">
           Para escuchar la radio desde esta página necesitas activar JavaScript. También puedes
-          <a href="https://radio.estampasandinas.com/public/estampas_andinas">abrir el reproductor de Estampas Andinas</a>
+          <a href={RADIO_PUBLIC_PAGE_URL}>abrir el reproductor de Estampas Andinas</a>
           directamente.
         </p>
       </noscript>

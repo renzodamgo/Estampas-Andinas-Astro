@@ -1,6 +1,6 @@
 // Single audio player for the whole page: the live stream and the recorded shows.
 // UI scripts subscribe to the state and call the actions; nothing here touches the DOM.
-import { NOW_PLAYING_URL, PODCASTS_URL, STREAM_URL } from "../components/radio/config";
+import { HISTORY_URL, NOW_PLAYING_URL, RECORDINGS_URL, STREAM_URL } from "../components/radio/config";
 
 export type Song = { title?: string; artist?: string; text?: string; art?: string };
 export type HistoryItem = { played_at: number; song: Song };
@@ -14,8 +14,48 @@ export type Episode = {
   media?: { length_text?: string; length?: number } | null;
   links: { download: string };
 };
-type Mount = { url: string; bitrate: number; is_default?: boolean };
-type Podcast = { links: { episodes: string }; is_published?: boolean };
+type CurrentTrack = {
+  id?: string | number;
+  title?: string;
+  artist?: string;
+  album?: string | null;
+  duration_ms?: number;
+} | null;
+type NowPlayingResponse = {
+  station_slug?: string;
+  station_name?: string;
+  running?: boolean;
+  is_live?: boolean;
+  live_dj_name?: string | null;
+  live_title?: string | null;
+  program_title?: string | null;
+  current_track?: CurrentTrack;
+  next_track?: CurrentTrack;
+  elapsed_ms?: number;
+  remaining_ms?: number;
+  listeners_current?: number;
+  listeners_unique?: number;
+  updated_at?: string;
+};
+type HistoryEntry = {
+  id?: string | number;
+  title?: string;
+  artist?: string;
+  source?: string;
+  started_at?: string;
+  duration_ms?: number;
+};
+type PublicRecording = {
+  id: string | number;
+  title?: string;
+  description?: string | null;
+  dj_name?: string | null;
+  started_at?: string;
+  ended_at?: string | null;
+  duration_ms?: number;
+  format?: string | null;
+  audio_url?: string;
+};
 
 export type PlayerState = {
   mode: "live" | "episode";
@@ -120,15 +160,15 @@ state.saver = wantsSaver();
 
 // ---------- album art ----------
 const artCache = new Map<string, Promise<string | null>>();
-// AzuraCast answers with its own generic cover when a song has no art, so resolve it once
-// and fall back to our logo in that case. Skipped on 2G / Data Saver.
-export function resolveArt(url?: string): Promise<string | null> {
+// DamianCast does not expose cover art; resolve the URL if one is present and
+// fall back to our logo otherwise. Skipped on 2G / Data Saver.
+export function resolveArt(url?: string | null): Promise<string | null> {
   if (!url || verySlowNet()) return Promise.resolve(null);
   let hit = artCache.get(url);
   if (!hit) {
     hit = fetch(url)
       .then(async (res) => {
-        if (!res.ok || res.url.includes("generic_song")) {
+        if (!res.ok) {
           if (res.body && res.body.cancel) void res.body.cancel();
           return null;
         }
@@ -149,6 +189,7 @@ async function startAudio(src: string, auto = false) {
   state.loading = true;
   emit();
   audio.src = src;
+  audio.load();
   try {
     await audio.play(); // old browsers return undefined, which await accepts
   } catch {
@@ -166,13 +207,14 @@ async function startAudio(src: string, auto = false) {
 }
 
 export async function playLive(auto = false) {
+  if (!state.online) return;
   disarmFirstGesture();
   userStopped = false;
   state.mode = "live";
   state.episode = null;
   state.duration = songDuration;
-  // Reload so we join the live edge instead of resuming a stale buffer.
-  await startAudio(`${liveUrl()}?t=${Date.now()}`, auto);
+  state.error = "";
+  await startAudio(liveUrl(), auto);
 }
 
 export async function playEpisode(ep: Episode) {
@@ -258,6 +300,7 @@ audio.addEventListener("error", () => {
   if (!audio.getAttribute("src")) return;
   const wasEpisode = state.mode === "episode";
   stop();
+  if (!wasEpisode && !state.online) return;
   state.error = wasEpisode
     ? "No se pudo cargar el programa. Intenta de nuevo."
     : "Se cortó la transmisión. Presiona reproducir para reconectar.";
@@ -308,40 +351,72 @@ async function refresh() {
   try {
     const res = await fetch(NOW_PLAYING_URL, { cache: "no-store" });
     if (!res.ok) throw new Error(String(res.status));
-    const data = await res.json();
-    state.online = Boolean(data.is_online);
-    state.isLive = Boolean(data.live?.is_live);
-    state.streamer = String(data.live?.streamer_name ?? "");
+    const data = (await res.json()) as NowPlayingResponse;
 
-    const mounts = (data.station?.mounts ?? []) as Mount[];
-    const def = mounts.find((m) => m.is_default) ?? mounts[0];
-    if (def) defaultStream = def.url;
-    state.lowMount =
-      (def &&
-        mounts
-          .filter((m) => m !== def && m.bitrate && m.bitrate < def.bitrate)
-          .sort((a, b) => a.bitrate - b.bitrate)[0]) ||
-      null;
+    state.online = Boolean(data.running);
+    state.isLive = Boolean(data.is_live);
+    state.streamer = String(data.live_dj_name ?? "");
+    state.listeners = Number(data.listeners_current) || 0;
+    state.lowMount = null;
+    defaultStream = STREAM_URL;
     state.saver = wantsSaver();
+    if (!state.online) state.error = "";
 
-    const np = data.now_playing ?? {};
-    const song: Song = np.song ?? {};
-    songDuration = Number(np.duration) || 0;
-    baseElapsed = Number(np.elapsed) || 0;
+    const track = data.current_track ?? null;
+    const liveTitle = String(data.live_title ?? "").trim();
+    const dj = state.streamer.trim();
+    const trackTitle = String(track?.title ?? "").trim();
+    const trackArtist = String(track?.artist ?? "").trim();
+    const stationName = String(data.station_name ?? "").trim() || "Estampas Andinas";
+    const title = state.isLive
+      ? liveTitle || trackTitle || stationName
+      : trackTitle || stationName;
+    const artist = state.isLive
+      ? dj || trackArtist
+      : trackArtist || (track ? "" : "Música andina, huaynos tarmeños y más");
+
+    const durationMs = Number(track?.duration_ms) || 0;
+    const elapsedMs = Number(data.elapsed_ms) || 0;
+    const remainingMs = Number(data.remaining_ms) || 0;
+    songDuration =
+      durationMs > 0 ? durationMs / 1000 : Math.max(0, (elapsedMs + remainingMs) / 1000);
+    baseElapsed = Math.max(0, elapsedMs / 1000);
     fetchedAt = Date.now();
     if (state.mode === "live") state.duration = songDuration;
 
-    if (np.sh_id !== currentId) {
-      currentId = np.sh_id;
-      state.title = song.title || song.text || "Estampas Andinas";
-      state.artist = song.artist || "";
-      state.art = await resolveArt(song.art);
+    state.title = title;
+    state.artist = artist;
+    const id = `${state.isLive ? "live" : "music"}|${track?.id ?? ""}|${state.isLive ? liveTitle : ""}|${state.isLive ? dj : ""}`;
+    if (id !== currentId) {
+      currentId = id;
+      state.art = await resolveArt(null);
       setMediaSession();
     }
-    state.listeners = Number(data.listeners?.current) || 0;
-    state.history = ((data.song_history as HistoryItem[] | undefined) ?? []).slice(0, 30);
   } catch {
     // Keep the last known state; the next poll retries.
+  }
+  emit();
+}
+
+async function refreshHistory() {
+  try {
+    const res = await fetch(HISTORY_URL, { cache: "no-store" });
+    if (!res.ok) throw new Error(String(res.status));
+    const raw = await res.json();
+    const entries = Array.isArray(raw) ? (raw as HistoryEntry[]) : [];
+    state.history = entries
+      .map((entry) => ({
+        played_at: Date.parse(String(entry.started_at ?? "")) / 1000,
+        song: {
+          title: String(entry.title ?? ""),
+          artist: String(entry.artist ?? ""),
+        },
+      }))
+      .filter((item) => Number.isFinite(item.played_at) && item.played_at > 0)
+      .sort((a, b) => b.played_at - a.played_at)
+      .slice(0, 30);
+  } catch {
+    // Keep the last known history; the next poll retries.
   }
   emit();
 }
@@ -360,19 +435,28 @@ function tick() {
 // ---------- recorded shows ----------
 async function loadEpisodes() {
   try {
-    const res = await fetch(PODCASTS_URL);
-    if (!res.ok) return;
-    const podcasts = ((await res.json()) as Podcast[]).filter((p) => p.is_published !== false);
-    const lists = await Promise.all(
-      podcasts.map((p) =>
-        fetch(p.links.episodes)
-          .then((r) => (r.ok ? (r.json() as Promise<Episode[]>) : []))
-          .catch(() => [] as Episode[]),
-      ),
-    );
-    state.episodes = ([] as Episode[])
-      .concat(...lists)
-      .filter((e) => e.is_published !== false && e.has_media !== false)
+    const res = await fetch(RECORDINGS_URL, { cache: "no-store" });
+    if (!res.ok) throw new Error(String(res.status));
+    const raw = await res.json();
+    const recordings = Array.isArray(raw) ? (raw as PublicRecording[]) : [];
+    state.episodes = recordings
+      .map((r): Episode | null => {
+        if (!r.audio_url) return null;
+        const publishAt = Date.parse(String(r.started_at ?? "")) / 1000;
+        if (!Number.isFinite(publishAt)) return null;
+        const length = Math.max(0, Number(r.duration_ms) || 0) / 1000;
+        return {
+          id: String(r.id),
+          title: String(r.title ?? "Programa anterior"),
+          description_short: r.description ?? undefined,
+          publish_at: publishAt,
+          is_published: true,
+          has_media: true,
+          media: { length },
+          links: { download: r.audio_url },
+        };
+      })
+      .filter((e): e is Episode => e !== null)
       .sort((a, b) => b.publish_at - a.publish_at);
   } catch {
     /* keep the section hidden */
@@ -387,9 +471,11 @@ export function init() {
   if (started) return;
   started = true;
   const first = refresh();
+  void refreshHistory();
   void loadEpisodes();
   const begin = () => {
     void first.then(() => {
+      if (!state.online) return;
       if (verySlowNet()) {
         state.needsTap = true; // Data Saver / 2G: never start by itself
         emit();
@@ -405,8 +491,15 @@ export function init() {
     if (document.hidden && !state.playing) return;
     void refresh();
   }, 15_000);
+  setInterval(() => {
+    if (document.hidden) return;
+    void refreshHistory();
+  }, 30_000);
   setInterval(tick, 1000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) void refresh();
+    if (!document.hidden) {
+      void refresh();
+      void refreshHistory();
+    }
   });
 }
